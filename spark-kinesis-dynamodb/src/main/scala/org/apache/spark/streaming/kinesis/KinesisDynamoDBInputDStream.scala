@@ -1,10 +1,10 @@
 package org.apache.spark.streaming.kinesis
 
+import com.amazonaws.services.kinesis.metrics.interfaces.MetricsLevel
 import com.amazonaws.services.kinesis.model.Record
 import org.apache.spark.streaming.kinesis.KinesisInputDStream.{
   DEFAULT_KINESIS_ENDPOINT_URL,
   DEFAULT_METRICS_ENABLED_DIMENSIONS,
-  DEFAULT_METRICS_LEVEL,
   DEFAULT_STORAGE_LEVEL
 }
 import org.apache.spark.streaming.receiver.Receiver
@@ -36,7 +36,9 @@ class KinesisDynamoDBInputDStream[T: ClassTag](
       kinesisCreds,
       dynamoDBCreds   = None,
       cloudWatchCreds = None,
-      DEFAULT_METRICS_LEVEL,
+      // KCL's default (DETAILED) publishes per-shard CloudWatch metrics; a DynamoDB
+      // Stream has thousands of short-lived shards, which makes that costly.
+      MetricsLevel.NONE,
       DEFAULT_METRICS_ENABLED_DIMENSIONS
     ) {
 
