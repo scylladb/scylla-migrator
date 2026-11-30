@@ -79,7 +79,9 @@ Drafts, fork PRs and closed PRs are skipped; Dependabot PRs get only the resolve
 also stops a running resolver after its current round. GitHub runs no `pull_request` workflow while the
 PR conflicts with its base, so merge the base yourself then. Helper logic and its tests:
 `.github/scripts/pr-resolver-tools.sh`, `.github/scripts/test-pr-resolver-tools.sh`. The bots need the
-`ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` repository secret. `PR_RESOLVER_TOKEN` (a GitHub App token
+`ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` repository secret. With the `LITELLM_BASE_URL` repository
+variable set (the proxy root, no `/v1`), they call that LiteLLM proxy instead, with the `LITELLM_API_KEY`
+secret and the qwen model. `PR_RESOLVER_TOKEN` (a GitHub App token
 or fine-grained PAT with contents:write) is needed when branch rules keep `github-actions[bot]` from pushing
 to PR branches, and for the loop to run on its own: without it, each resolver push waits in the PR for
 someone with write access to approve its review run.

@@ -55,7 +55,8 @@
 # conflicts no push gets a review or the resolver: merge the base yourself. Only a conflict
 # that appears while a run is in progress (the base moved) reaches the resolver.
 #
-# Requires one of these repo secrets: ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN.
+# Requires one of these repo secrets: ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN; or, to go through a
+# LiteLLM proxy, the repo variable LITELLM_BASE_URL (proxy root, no /v1) and secret LITELLM_API_KEY.
 name: PR code review
 
 on:
@@ -77,6 +78,17 @@ permissions:
   contents: read
 
 env:
+  # LiteLLM proxy when the repo variable LITELLM_BASE_URL is set: every Claude model alias (opus,
+  # sonnet, haiku: the main session, subagents and background calls) maps to qwen there. Unset,
+  # these are empty and the bots call Anthropic directly.
+  ANTHROPIC_BASE_URL: ${{ vars.LITELLM_BASE_URL }}
+  ANTHROPIC_DEFAULT_OPUS_MODEL: ${{ vars.LITELLM_BASE_URL && 'qwen' || '' }}
+  ANTHROPIC_DEFAULT_SONNET_MODEL: ${{ vars.LITELLM_BASE_URL && 'qwen' || '' }}
+  ANTHROPIC_DEFAULT_HAIKU_MODEL: ${{ vars.LITELLM_BASE_URL && 'qwen' || '' }}
+  # qwen answers about 3x slower than Claude, and LiteLLM retries or falls back while it is busy before it
+  # answers: give each request 15 minutes (Claude Code's default is 10) and more retries on errors.
+  API_TIMEOUT_MS: ${{ vars.LITELLM_BASE_URL && '900000' || '600000' }}
+  CLAUDE_CODE_MAX_RETRIES: ${{ vars.LITELLM_BASE_URL && '15' || '10' }}
   # Run every subagent in the foreground: a background subagent (in particular one launched
   # by another subagent) can still be running when the session ends, and its review or fix
   # is then lost.
@@ -202,7 +214,8 @@ jobs:
     if: needs.gate.outputs.should_review == 'true'
     runs-on: ubuntu-latest
     # Room for both review attempts; each Claude step has its own limit below.
-    timeout-minutes: 120
+    # Two review attempts of up to 150 minutes each through LiteLLM (GitHub caps a job at 360).
+    timeout-minutes: ${{ vars.LITELLM_BASE_URL && 330 || 120 }}
     permissions:
       contents: read
       pull-requests: write
@@ -250,9 +263,10 @@ jobs:
       - name: Write the review instructions
         id: instructions
         env:
-          # Opus for the PR's first review; Claude Code's default model for later pushes.
+          # Opus for the PR's first review; Claude Code's default model for later pushes. Through
+          # LiteLLM, qwen for every run: named, since the default would be its 1M-context alias, qwen[1m].
           CLAUDE_ARGS: >-
-            ${{ needs.gate.outputs.first_review == 'true' && '--model opus' || '' }}
+            ${{ vars.LITELLM_BASE_URL && '--model qwen' || needs.gate.outputs.first_review == 'true' && '--model opus' || '' }}
             --max-turns 120
             --allowedTools "Agent,Task,Skill,Read,Glob,Grep,Edit(//tmp/**),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(${{ runner.temp }}/pr-tools:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*)"
         run: |
@@ -363,11 +377,15 @@ jobs:
       - name: Review
         id: review
         continue-on-error: true
-        timeout-minutes: 50
+        # About 3x through LiteLLM: qwen is slower.
+        timeout-minutes: ${{ vars.LITELLM_BASE_URL && 150 || 50 }}
         uses: anthropics/claude-code-action@a26b07d8c778b0c43f64618e5fd29fd0f8af72e8 # v1.0.250
         with:
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # With LITELLM_BASE_URL set: the LiteLLM key only (no Anthropic credential goes to the proxy),
+          # and no inline-comment classifier, which calls api.anthropic.com directly with this key.
+          anthropic_api_key: ${{ vars.LITELLM_BASE_URL && secrets.LITELLM_API_KEY || !vars.LITELLM_BASE_URL && secrets.ANTHROPIC_API_KEY || '' }}
+          claude_code_oauth_token: ${{ !vars.LITELLM_BASE_URL && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          classify_inline_comments: ${{ vars.LITELLM_BASE_URL && 'false' || 'true' }}
           github_token: ${{ github.token }}
           # The run's actor is a bot after a resolver push with a GitHub App's PR_RESOLVER_TOKEN;
           # the action refuses bots not listed. The gate admits only PRs from this repository.
@@ -417,11 +435,15 @@ jobs:
 
       - name: Review (retry missing passes)
         if: steps.verify.outputs.missing != ''
-        timeout-minutes: 50
+        # About 3x through LiteLLM: qwen is slower.
+        timeout-minutes: ${{ vars.LITELLM_BASE_URL && 150 || 50 }}
         uses: anthropics/claude-code-action@a26b07d8c778b0c43f64618e5fd29fd0f8af72e8 # v1.0.250
         with:
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # With LITELLM_BASE_URL set: the LiteLLM key only (no Anthropic credential goes to the proxy),
+          # and no inline-comment classifier, which calls api.anthropic.com directly with this key.
+          anthropic_api_key: ${{ vars.LITELLM_BASE_URL && secrets.LITELLM_API_KEY || !vars.LITELLM_BASE_URL && secrets.ANTHROPIC_API_KEY || '' }}
+          claude_code_oauth_token: ${{ !vars.LITELLM_BASE_URL && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          classify_inline_comments: ${{ vars.LITELLM_BASE_URL && 'false' || 'true' }}
           github_token: ${{ github.token }}
           allowed_bots: '*'
           settings: ${{ runner.temp }}/agent-settings.json

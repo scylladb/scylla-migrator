@@ -25,7 +25,8 @@
 # approves it in the PR ("Approve workflows to run"); until then the resolver loops only
 # within this run (MAX_ROUNDS).
 #
-# Requires one of these repo secrets: ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN.
+# Requires one of these repo secrets: ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN; or, to go through a
+# LiteLLM proxy, the repo variable LITELLM_BASE_URL (proxy root, no /v1) and secret LITELLM_API_KEY.
 name: PR comment resolver
 
 on:
@@ -35,6 +36,17 @@ permissions:
   contents: read
 
 env:
+  # LiteLLM proxy when the repo variable LITELLM_BASE_URL is set: every Claude model alias (opus,
+  # sonnet, haiku: the main session, subagents and background calls) maps to qwen there. Unset,
+  # these are empty and the bots call Anthropic directly.
+  ANTHROPIC_BASE_URL: ${{ vars.LITELLM_BASE_URL }}
+  ANTHROPIC_DEFAULT_OPUS_MODEL: ${{ vars.LITELLM_BASE_URL && 'qwen' || '' }}
+  ANTHROPIC_DEFAULT_SONNET_MODEL: ${{ vars.LITELLM_BASE_URL && 'qwen' || '' }}
+  ANTHROPIC_DEFAULT_HAIKU_MODEL: ${{ vars.LITELLM_BASE_URL && 'qwen' || '' }}
+  # qwen answers about 3x slower than Claude, and LiteLLM retries or falls back while it is busy before it
+  # answers: give each request 15 minutes (Claude Code's default is 10) and more retries on errors.
+  API_TIMEOUT_MS: ${{ vars.LITELLM_BASE_URL && '900000' || '600000' }}
+  CLAUDE_CODE_MAX_RETRIES: ${{ vars.LITELLM_BASE_URL && '15' || '10' }}
   # Foreground subagents only (see pr-code-review.yml).
   CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"
   # Workflows whose active runs on the PR make this one stand down.
@@ -148,7 +160,8 @@ jobs:
     needs: gate
     if: needs.gate.outputs.should_run == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # About 3x through LiteLLM: qwen is slower.
+    timeout-minutes: ${{ vars.LITELLM_BASE_URL && 270 || 90 }}
     # Never run two resolvers on the same PR at once.
     concurrency:
       group: pr-comment-resolver-${{ needs.gate.outputs.pr_number }}
@@ -213,8 +226,11 @@ jobs:
         if: steps.r1.outputs.work == 'true'
         uses: anthropics/claude-code-action@a26b07d8c778b0c43f64618e5fd29fd0f8af72e8 # v1.0.250
         with:
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # With LITELLM_BASE_URL set: the LiteLLM key only (no Anthropic credential goes to the proxy),
+          # and no inline-comment classifier, which calls api.anthropic.com directly with this key.
+          anthropic_api_key: ${{ vars.LITELLM_BASE_URL && secrets.LITELLM_API_KEY || !vars.LITELLM_BASE_URL && secrets.ANTHROPIC_API_KEY || '' }}
+          claude_code_oauth_token: ${{ !vars.LITELLM_BASE_URL && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          classify_inline_comments: ${{ vars.LITELLM_BASE_URL && 'false' || 'true' }}
           github_token: ${{ github.token }}
           # The run's actor is a bot after a PR_RESOLVER_TOKEN push by a GitHub App, or on a
           # Dependabot PR; the action refuses bots not listed. The gate admits only PRs from
@@ -225,6 +241,8 @@ jobs:
           # of the agents' reach by the install step above.
           settings: ${{ runner.temp }}/agent-settings.json
           claude_args: >-
+            # qwen through LiteLLM, named (the default would be its 1M-context alias, qwen[1m]).
+            ${{ vars.LITELLM_BASE_URL && '--model qwen' || '' }}
             --max-turns 150
             --allowedTools "Skill,Read,Glob,Grep,Edit(./**),Edit(//tmp/**),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(${{ runner.temp }}/pr-tools:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git merge --abort),Bash(git add:*),Bash(git commit:*)"
           prompt: |
@@ -303,8 +321,11 @@ jobs:
         if: steps.r2.outputs.work == 'true'
         uses: anthropics/claude-code-action@a26b07d8c778b0c43f64618e5fd29fd0f8af72e8 # v1.0.250
         with:
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # With LITELLM_BASE_URL set: the LiteLLM key only (no Anthropic credential goes to the proxy),
+          # and no inline-comment classifier, which calls api.anthropic.com directly with this key.
+          anthropic_api_key: ${{ vars.LITELLM_BASE_URL && secrets.LITELLM_API_KEY || !vars.LITELLM_BASE_URL && secrets.ANTHROPIC_API_KEY || '' }}
+          claude_code_oauth_token: ${{ !vars.LITELLM_BASE_URL && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          classify_inline_comments: ${{ vars.LITELLM_BASE_URL && 'false' || 'true' }}
           github_token: ${{ github.token }}
           # The run's actor is a bot after a PR_RESOLVER_TOKEN push by a GitHub App, or on a
           # Dependabot PR; the action refuses bots not listed. The gate admits only PRs from
@@ -315,6 +336,8 @@ jobs:
           # of the agents' reach by the install step above.
           settings: ${{ runner.temp }}/agent-settings.json
           claude_args: >-
+            # qwen through LiteLLM, named (the default would be its 1M-context alias, qwen[1m]).
+            ${{ vars.LITELLM_BASE_URL && '--model qwen' || '' }}
             --max-turns 150
             --allowedTools "Skill,Read,Glob,Grep,Edit(./**),Edit(//tmp/**),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(${{ runner.temp }}/pr-tools:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git merge --abort),Bash(git add:*),Bash(git commit:*)"
           prompt: |
@@ -394,8 +417,11 @@ jobs:
         if: steps.r3.outputs.work == 'true'
         uses: anthropics/claude-code-action@a26b07d8c778b0c43f64618e5fd29fd0f8af72e8 # v1.0.250
         with:
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # With LITELLM_BASE_URL set: the LiteLLM key only (no Anthropic credential goes to the proxy),
+          # and no inline-comment classifier, which calls api.anthropic.com directly with this key.
+          anthropic_api_key: ${{ vars.LITELLM_BASE_URL && secrets.LITELLM_API_KEY || !vars.LITELLM_BASE_URL && secrets.ANTHROPIC_API_KEY || '' }}
+          claude_code_oauth_token: ${{ !vars.LITELLM_BASE_URL && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          classify_inline_comments: ${{ vars.LITELLM_BASE_URL && 'false' || 'true' }}
           github_token: ${{ github.token }}
           # The run's actor is a bot after a PR_RESOLVER_TOKEN push by a GitHub App, or on a
           # Dependabot PR; the action refuses bots not listed. The gate admits only PRs from
@@ -406,6 +432,8 @@ jobs:
           # of the agents' reach by the install step above.
           settings: ${{ runner.temp }}/agent-settings.json
           claude_args: >-
+            # qwen through LiteLLM, named (the default would be its 1M-context alias, qwen[1m]).
+            ${{ vars.LITELLM_BASE_URL && '--model qwen' || '' }}
             --max-turns 150
             --allowedTools "Skill,Read,Glob,Grep,Edit(./**),Edit(//tmp/**),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(${{ runner.temp }}/pr-tools:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git merge --abort),Bash(git add:*),Bash(git commit:*)"
           prompt: |
