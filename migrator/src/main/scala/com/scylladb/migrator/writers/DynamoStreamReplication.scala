@@ -10,6 +10,7 @@ import com.scylladb.migrator.config.{
   TargetSettings
 }
 import org.apache.logging.log4j.LogManager
+import org.apache.spark.HashPartitioner
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.streaming.StreamingContext
@@ -21,6 +22,7 @@ import org.apache.spark.streaming.kinesis.{
 }
 import org.apache.spark.util.LongAccumulator
 import com.scylladb.migrator.DynamoUtils
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient
 import software.amazon.awssdk.services.dynamodb.model.{
   AttributeValue => AttributeValueV2,
   DeleteItemRequest,
@@ -31,7 +33,8 @@ import software.amazon.awssdk.services.dynamodb.model.{
 import java.security.MessageDigest
 import java.time.Instant
 import java.util
-import java.util.Date
+import java.util.{ Base64, Date }
+import java.util.concurrent.ConcurrentHashMap
 import scala.jdk.CollectionConverters._
 import scala.util.Using
 
@@ -84,6 +87,8 @@ object DynamoStreamReplication {
       spark.sparkContext.longAccumulator("migrator.deleteCount")
     val droppedRecordsCount: LongAccumulator =
       spark.sparkContext.longAccumulator("migrator.droppedRecords")
+    val supersededCount: LongAccumulator =
+      spark.sparkContext.longAccumulator("migrator.supersededChanges")
   }
 
   /** Apply a stream of decoded source changes to the target DynamoDB table within a Spark
@@ -99,6 +104,15 @@ object DynamoStreamReplication {
     * structurally: there is no convenience overload that accepts fewer arguments and silently leaks
     * on every call. (Finding ARCH-4 of the cross-model review — the previous 4-arg overload encoded
     * this invariant only in prose, which is fragile to future test or refactor changes.)
+    *
+    * Within a batch, only the latest change to each target item is applied. "Latest" is the
+    * position in `msgs`: the receiver stores records in the order each shard returned them, and all
+    * changes to one item come from the same shard, so a later partition (or a later offset in the
+    * same partition) holds the newer change. After that reduction every remaining change touches a
+    * distinct item, so the writes are spread over all the executor cores and run concurrently.
+    * Batches still run one at a time, which keeps the order across batches. (Previously each
+    * receiver block was written by one task, one item at a time, so the write rate was capped by
+    * the handful of blocks a batch holds, not by the cluster size.)
     */
   private[writers] def run(
     msgs: RDD[Option[StreamChange]],
@@ -107,27 +121,38 @@ object DynamoStreamReplication {
     targetTableDesc: TableDescription,
     metrics: Metrics
   )(implicit spark: SparkSession): Unit = {
-    val rdd = msgs.flatMap(_.toSeq)
     val putCount = metrics.putCount
     val deleteCount = metrics.deleteCount
+    val supersededCount = metrics.supersededCount
     val keyAttributeNames = targetTableDesc.keySchema.asScala.map(_.attributeName).toSet
+    // Several partitions per core, so that the core held by the receiver and uneven hashing don't
+    // leave a few tasks running after the rest of the batch is done.
+    val partitioner = new HashPartitioner(4 * math.max(1, spark.sparkContext.defaultParallelism))
 
-    rdd.foreachPartition { partition =>
+    val latestPerItem = msgs
+      .mapPartitionsWithIndex { (partitionIndex, changes) =>
+        changes.flatMap(_.iterator).zipWithIndex.map { case (change, offset) =>
+          val position = (partitionIndex.toLong << 32) | offset.toLong
+          // A change without a complete key is never merged with another one.
+          val itemKey = targetKey(change.item, renamesMap, keyAttributeNames).toRight(position)
+          itemKey -> (position -> change)
+        }
+      }
+      .reduceByKey(
+        partitioner,
+        { (a: (Long, StreamChange), b: (Long, StreamChange)) =>
+          supersededCount.add(1)
+          if (a._1 >= b._1) a else b
+        }
+      )
+
+    latestPerItem.foreachPartition { partition =>
       if (partition.nonEmpty) {
-        Using.resource(
-          DynamoUtils.buildDynamoClient(
-            target.endpoint,
-            target.finalCredentials.map(_.toProvider),
-            target.region,
-            DynamoUtils.removeConsumedCapacityInterceptors(target.removeConsumedCapacity),
-            target.alternatorSettings
-          )
-        ) { client =>
-          partition.foreach { case StreamChange(item, op) =>
+        withTargetClient(target) { client =>
+          partition.foreach { case (_, (_, StreamChange(item, op))) =>
             val itemConverted = item.asScala.map { case (k, v) =>
               k -> AttributeValueUtils.fromV1(v)
             }.asJava
-
             op match {
               case OpType.Put =>
                 putCount.add(1)
@@ -169,6 +194,7 @@ object DynamoStreamReplication {
            |  - ${putCount.value} items to UPSERT
            |  - ${deleteCount.value} items to DELETE
            |  - ${metrics.droppedRecordsCount.value} Kinesis records dropped by deserialization (lifetime total)
+           |  - ${supersededCount.value} changes skipped because a later change to the same item was in the same batch (lifetime total)
            |""".stripMargin
       )
     } else {
@@ -177,6 +203,60 @@ object DynamoStreamReplication {
       log.debug("No changes to apply")
     }
   }
+
+  /** The target item a change applies to: its key attributes (after renames), sorted by name, each
+    * value tagged with its type. `None` if the change lacks one of the key attributes.
+    */
+  private def targetKey(
+    item: DynamoItem,
+    renamesMap: Map[String, String],
+    keyAttributeNames: Set[String]
+  ): Option[List[(String, String)]] = {
+    val parts = item.asScala.toList.flatMap { case (name, value) =>
+      val renamed = renamesMap.getOrElse(name, name)
+      if (!keyAttributeNames.contains(renamed)) None
+      else
+        Option(value.getS)
+          .map("S:" + _)
+          .orElse(
+            Option(value.getN)
+              .map(n => "N:" + new java.math.BigDecimal(n).stripTrailingZeros.toPlainString)
+          )
+          .orElse(Option(value.getB).map { b =>
+            val bytes = new Array[Byte](b.remaining)
+            b.duplicate().get(bytes)
+            "B:" + Base64.getEncoder.encodeToString(bytes)
+          })
+          .map(renamed -> _)
+    }
+    if (parts.size == keyAttributeNames.size) Some(parts.sortBy(_._1)) else None
+  }
+
+  /** One client per target per executor JVM, shared by all the tasks and batches it runs, instead
+    * of one per partition per batch (which also churned through ephemeral ports: "Cannot assign
+    * requested address"). Not used with `assumeRole` credentials, because those are temporary and
+    * resolved when the client is built.
+    */
+  private lazy val targetClients =
+    new ConcurrentHashMap[TargetSettings.DynamoDBLike, DynamoDbClient]()
+
+  private def buildTargetClient(target: TargetSettings.DynamoDBLike): DynamoDbClient =
+    DynamoUtils.buildDynamoClient(
+      target.endpoint,
+      target.finalCredentials.map(_.toProvider),
+      target.region,
+      DynamoUtils.removeConsumedCapacityInterceptors(target.removeConsumedCapacity),
+      target.alternatorSettings
+    )
+
+  private def withTargetClient[A](target: TargetSettings.DynamoDBLike)(f: DynamoDbClient => A): A =
+    if (target.credentials.exists(_.assumeRole.isDefined))
+      Using.resource(buildTargetClient(target))(f)
+    else
+      f(
+        targetClients
+          .computeIfAbsent(target, (t: TargetSettings.DynamoDBLike) => buildTargetClient(t))
+      )
 
   /** Build the streaming DStream that replays source changes into `target` once the initial
     * snapshot has completed. Dispatches on [[TargetSettings.DynamoDB.streamChanges]]:
@@ -289,6 +369,9 @@ object DynamoStreamReplication {
         log.info(s"Kinesis KCL application (checkpoint) name: $appName")
 
         val metrics = new Metrics(spark)
+        // The message handler runs on the receivers, so Spark serializes it; capture only the
+        // accumulator (Metrics itself is not Serializable).
+        val droppedRecordsCount = metrics.droppedRecordsCount
 
         // Option A's defining choice: use Spark's built-in KinesisInputDStream rather than a
         // custom receiver. We buildWithMessageHandler so the DStream element type is already
@@ -313,7 +396,7 @@ object DynamoStreamReplication {
             // Count silent drops so a stream full of malformed KDS payloads surfaces in the
             // per-batch log line instead of vanishing into the void.
             val parsed = KinesisJsonDeserializer.parseRecord(rec)
-            if (parsed.isEmpty) metrics.droppedRecordsCount.add(1)
+            if (parsed.isEmpty) droppedRecordsCount.add(1)
             parsed
           }
           .foreachRDD { msgs =>

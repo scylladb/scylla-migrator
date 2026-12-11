@@ -21,6 +21,7 @@ import java.util.concurrent.ConcurrentHashMap
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
+import com.amazonaws.ClientConfiguration
 import com.amazonaws.services.cloudwatch.AmazonCloudWatchClientBuilder
 import com.amazonaws.services.dynamodbv2.{
   AmazonDynamoDBClientBuilder,
@@ -39,6 +40,7 @@ import com.amazonaws.services.kinesis.clientlibrary.lib.worker.{
 }
 import com.amazonaws.services.kinesis.metrics.interfaces.MetricsLevel
 import com.amazonaws.services.kinesis.model.Record
+import org.apache.spark.SparkEnv
 import org.apache.spark.internal.Logging
 import org.apache.spark.storage.{ StorageLevel, StreamBlockId }
 import org.apache.spark.streaming.Duration
@@ -164,11 +166,26 @@ private[kinesis] class KinesisDynamoDBReceiver[T](
     kinesisCheckpointer = new KinesisDynamoDBCheckpointer(receiver, checkpointInterval, workerId)
     val kinesisProvider = kinesisCreds.provider
 
+    // One KCL worker reads every shard of the stream. On a replay from TRIM_HORIZON
+    // that is ~1.5k shards at once, each GetRecords returning up to maxRecords
+    // records held until the receiver stores them, and every shard task sharing one
+    // HTTP connection pool (SDK default 50). Both are tunable from the Spark conf.
+    val sparkConf = SparkEnv.get.conf
+    val maxRecords = sparkConf.getInt("spark.scylla.kcl.maxRecords", 1000)
+    val maxConnections =
+      sparkConf.getInt(
+        "spark.scylla.kcl.maxConnections",
+        ClientConfiguration.DEFAULT_MAX_CONNECTIONS
+      )
+    val clientConfiguration = new ClientConfiguration().withMaxConnections(maxConnections)
+    logInfo(s"KCL maxRecords=$maxRecords, maxConnections=$maxConnections")
+
     val dynamoDBClient =
       AmazonDynamoDBClientBuilder
         .standard()
         .withCredentials(dynamoDBCreds.fold(kinesisProvider)(_.provider))
         .withRegion(regionName)
+        .withClientConfiguration(clientConfiguration)
         .build()
 
     val actualStreamName =
@@ -192,7 +209,7 @@ private[kinesis] class KinesisDynamoDBReceiver[T](
         .withMetricsLevel(metricsLevel)
         .withMetricsEnabledDimensions(metricsEnabledDimensions.asJava)
         .withIdleTimeBetweenReadsInMillis(500)
-        .withMaxRecords(1000)
+        .withMaxRecords(maxRecords)
         .withFailoverTimeMillis(60000)
         .withParentShardPollIntervalMillis(10000)
 
@@ -223,6 +240,7 @@ private[kinesis] class KinesisDynamoDBReceiver[T](
           .builder()
           .withCredentials(kinesisProvider)
           .withRegion(regionName)
+          .withClientConfiguration(clientConfiguration)
           .build()
       )
 

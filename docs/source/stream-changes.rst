@@ -223,3 +223,13 @@ When the source is a DynamoDB S3 export (``type: dynamodb-s3-export``), the expo
 * If the manifest does not contain ``exportTime`` or ``startTime`` (e.g. a very old export format), the migrator logs a warning and falls back to ``Instant.now()`` — writes between the export and that instant are lost. Set ``streamChanges.initialTimestamp`` explicitly in that case.
 * If you omit ``streamSource`` while requesting ``streamChanges``, the migrator **fails fast** at startup rather than silently skipping the streaming phase (finding ARCH-1 from the cross-model review).
 
+**DynamoDB Streams after an S3 export**
+
+``streamChanges: {type: dynamodb}`` also works with an S3-export source, under these conditions:
+
+* The live table must already have a ``NEW_IMAGE`` or ``NEW_AND_OLD_IMAGES`` stream that was created before the export. The migrator reuses it and never calls ``UpdateTable``; it fails if the table has no stream, or if the stream is newer than the export, because the changes in between are in neither.
+* The replay starts at ``TRIM_HORIZON``, and DynamoDB Streams keeps records for 24 hours. The migrator fails before and after the snapshot transfer if ``exportTime`` is more than 23 hours old. Export, transfer and stream start must therefore fit in that window; otherwise use Kinesis.
+* ``TRIM_HORIZON`` also replays up to 24 hours of changes made *before* the export over the snapshot. The stream delivers each item's changes in order, so the item converges to its latest value once the replay passes ``exportTime``.
+* The KCL lease table is ``migrator_<table>``. Delete it before re-running, or the replay resumes from its checkpoints.
+* On a global table, the replication process already reads the stream. AWS recommends a single additional reader per shard.
+

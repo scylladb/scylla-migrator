@@ -120,7 +120,18 @@ object AlternatorMigrator {
         )
       )
 
-      if (exportStartTime.isEmpty) {
+      if (target.streamChanges == StreamChangesSetting.DynamoDBStreams) {
+        val exportTime = exportStartTime.getOrElse(
+          sys.error(
+            "S3 export manifest does not contain 'exportTime' or 'startTime'; without it the " +
+              "migrator can't tell whether the DynamoDB Stream still holds every change made " +
+              "since the export."
+          )
+        )
+        DynamoUtils.checkStreamPredates(streamedSource, exportTime)
+        if (!target.skipInitialSnapshotTransfer.contains(true))
+          checkDynamoStreamWindow(exportTime, "before the snapshot transfer")
+      } else if (exportStartTime.isEmpty) {
         log.warn(
           "S3 export manifest does not contain 'exportTime' or 'startTime'; the Kinesis " +
             "AT_TIMESTAMP will fall back to 'Instant.now()' when the migrator starts (before " +
@@ -154,6 +165,27 @@ object AlternatorMigrator {
         migratorConfig
       )
     }
+  }
+
+  /** DynamoDB Streams keeps records for 24 hours and the replay starts at TrimHorizon, so the
+    * records from `exportTime` onwards are only all there while `exportTime` is less than 24 hours
+    * old. The margin leaves time for KCL to read the oldest shards before they are trimmed.
+    */
+  private val DynamoStreamMaxReplayAge = java.time.Duration.ofHours(23)
+
+  private def checkDynamoStreamWindow(exportTime: Instant, when: String): Unit = {
+    val age = java.time.Duration.between(exportTime, Instant.now())
+    if (age.compareTo(DynamoStreamMaxReplayAge) > 0)
+      throw new IllegalStateException(
+        s"The S3 export was taken at $exportTime, ${age.toMinutes} minutes ago ($when). " +
+          s"DynamoDB Streams keeps changes for 24 hours, so the replay from TrimHorizon can no " +
+          s"longer be relied on to include every change since the export (limit " +
+          s"${DynamoStreamMaxReplayAge.toHours}h). Take a new export and start again."
+      )
+    log.info(
+      s"S3 export taken at $exportTime, ${age.toMinutes} minutes ago ($when); within the " +
+        s"${DynamoStreamMaxReplayAge.toHours}h DynamoDB Streams replay limit"
+    )
   }
 
   /** @param sourceRDD
@@ -197,7 +229,10 @@ object AlternatorMigrator {
                 "Source is a Dynamo table and DynamoDB Streams replication requested; enabling " +
                   "Dynamo Stream"
               )
-              DynamoUtils.enableDynamoStream(streamedSource)
+              DynamoUtils.enableDynamoStream(
+                streamedSource,
+                requireExisting = source.isInstanceOf[SourceSettings.DynamoDBS3Export]
+              )
             case kinesis: StreamChangesSetting.KinesisDataStreams =>
               require(
                 streamedSource.region.isDefined,
@@ -281,6 +316,12 @@ object AlternatorMigrator {
       }
 
       for (streamedSource <- maybeStreamedSource) {
+        if (
+          target.streamChanges == StreamChangesSetting.DynamoDBStreams &&
+          source.isInstanceOf[SourceSettings.DynamoDBS3Export] &&
+          !target.skipInitialSnapshotTransfer.contains(true)
+        )
+          checkDynamoStreamWindow(snapshotStartTime, "after the snapshot transfer")
         log.info("Starting to transfer changes")
         val streamingContext = new StreamingContext(spark.sparkContext, Seconds(5))
 

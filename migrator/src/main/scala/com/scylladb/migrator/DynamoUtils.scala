@@ -344,7 +344,15 @@ object DynamoUtils {
       }
     }
 
-  def enableDynamoStream(source: SourceSettings.DynamoDB): Unit =
+  /** Enable a NEW_IMAGE DynamoDB Stream on the source table, or reuse the one it already has if
+    * that one carries new images (NEW_IMAGE or NEW_AND_OLD_IMAGES). UpdateTable fails on a table
+    * whose stream is already enabled, and the view type of an existing stream can't be changed.
+    *
+    * @param requireExisting
+    *   Fail instead of enabling a stream. Set when replaying after an S3 export: a stream enabled
+    *   now has no record of the changes made since the export.
+    */
+  def enableDynamoStream(source: SourceSettings.DynamoDB, requireExisting: Boolean = false): Unit =
     Using.resource(
       buildDynamoClient(
         source.endpoint,
@@ -361,20 +369,33 @@ object DynamoUtils {
           source.region
         )
       ) { sourceStreamsClient =>
-        sourceClient
-          .updateTable(
-            UpdateTableRequest
-              .builder()
-              .tableName(source.table)
-              .streamSpecification(
-                StreamSpecification
-                  .builder()
-                  .streamEnabled(true)
-                  .streamViewType(StreamViewType.NEW_IMAGE)
-                  .build()
-              )
-              .build()
-          )
+        val currentSpec = Option(
+          sourceClient
+            .describeTable(DescribeTableRequest.builder().tableName(source.table).build())
+            .table
+            .streamSpecification
+        ).filter(spec => Option(spec.streamEnabled).exists(_.booleanValue))
+        currentSpec match {
+          case Some(spec)
+              if spec.streamViewType == StreamViewType.NEW_IMAGE ||
+                spec.streamViewType == StreamViewType.NEW_AND_OLD_IMAGES =>
+            log.info(
+              s"Table '${source.table}' already has a ${spec.streamViewType} stream; reusing it"
+            )
+          case Some(spec) =>
+            throw new RuntimeException(
+              s"Table '${source.table}' has a ${spec.streamViewType} stream, which carries no new " +
+                "images. A stream's view type can't be changed; disable it first or use Kinesis."
+            )
+          case None if requireExisting =>
+            throw new RuntimeException(
+              s"Table '${source.table}' has no DynamoDB Stream. A stream enabled now would not " +
+                "contain the changes made since the S3 export; enable the stream, take a new " +
+                "export, and retry."
+            )
+          case None =>
+            enableNewImageStream(sourceClient, source.table)
+        }
 
         val maxRetries = 60 // 60 * 5s = 5 minutes
         var retries = 0
@@ -409,6 +430,62 @@ object DynamoUtils {
         }
       }
     }
+
+  /** Fail unless the table's current stream was created no later than `exportTime`; changes made
+    * between the export and a later stream's creation are in neither. The stream label is its
+    * creation time in UTC, e.g. `2024-01-30T18:53:28.324`.
+    */
+  def checkStreamPredates(source: SourceSettings.DynamoDB, exportTime: Instant): Unit =
+    Using.resource(
+      buildDynamoClient(
+        source.endpoint,
+        source.finalCredentials.map(_.toProvider),
+        source.region,
+        removeConsumedCapacityInterceptors(source.removeConsumedCapacity),
+        source.alternatorSettings
+      )
+    ) { client =>
+      val label = Option(
+        client
+          .describeTable(DescribeTableRequest.builder().tableName(source.table).build())
+          .table
+          .latestStreamLabel
+      )
+      label.flatMap(l =>
+        Try(java.time.LocalDateTime.parse(l).toInstant(java.time.ZoneOffset.UTC)).toOption
+      ) match {
+        case Some(created) if created.isAfter(exportTime) =>
+          throw new IllegalStateException(
+            s"The DynamoDB Stream of table '${source.table}' was created at $created, after the " +
+              s"S3 export ($exportTime); the changes in between are lost. Take a new export."
+          )
+        case Some(created) =>
+          log.info(s"DynamoDB Stream of '${source.table}' created at $created, before the export")
+        case None =>
+          log.warn(
+            s"Could not read the stream creation time of '${source.table}' (label: $label); " +
+              "not checking that the stream predates the export"
+          )
+      }
+    }
+
+  private def enableNewImageStream(client: DynamoDbClient, table: String): Unit = {
+    client
+      .updateTable(
+        UpdateTableRequest
+          .builder()
+          .tableName(table)
+          .streamSpecification(
+            StreamSpecification
+              .builder()
+              .streamEnabled(true)
+              .streamViewType(StreamViewType.NEW_IMAGE)
+              .build()
+          )
+          .build()
+      )
+    ()
+  }
 
   /** Enable the Kinesis Data Streams destination for the source DynamoDB table so that its change
     * records start being published to `streamArn`. Idempotent across three paths:
