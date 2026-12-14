@@ -382,6 +382,13 @@ object DynamoUtils {
             log.info(
               s"Table '${source.table}' already has a ${spec.streamViewType} stream; reusing it"
             )
+            if (!requireExisting)
+              log.warn(
+                s"The replay starts at TRIM_HORIZON, so up to 24 hours of changes made to " +
+                  s"'${source.table}' BEFORE the snapshot scan are applied again after it. Items " +
+                  "can briefly go back to an older value until the replay catches up; each item " +
+                  "converges to its latest value because a shard delivers its changes in order."
+              )
           case Some(spec) =>
             throw new RuntimeException(
               s"Table '${source.table}' has a ${spec.streamViewType} stream, which carries no new " +
@@ -451,6 +458,7 @@ object DynamoUtils {
           .table
           .latestStreamLabel
       )
+      val labelText = label.getOrElse("<none>")
       label.flatMap(l =>
         Try(java.time.LocalDateTime.parse(l).toInstant(java.time.ZoneOffset.UTC)).toOption
       ) match {
@@ -462,10 +470,33 @@ object DynamoUtils {
         case Some(created) =>
           log.info(s"DynamoDB Stream of '${source.table}' created at $created, before the export")
         case None =>
-          log.warn(
-            s"Could not read the stream creation time of '${source.table}' (label: $label); " +
-              "not checking that the stream predates the export"
+          throw new IllegalStateException(
+            s"Could not read the stream creation time of '${source.table}' (label: $labelText), " +
+              s"so the migrator can't check that the stream predates the S3 export ($exportTime). " +
+              "Without that check, changes made between the export and the stream's creation may " +
+              "be lost."
           )
+      }
+    }
+
+  /** Whether the KCL lease table of `appName` exists, i.e. an earlier run already consumed the
+    * stream and a new run resumes from its leases instead of from TRIM_HORIZON.
+    */
+  def leaseTableExists(source: SourceSettings.DynamoDB, appName: String): Boolean =
+    Using.resource(
+      buildDynamoClient(
+        source.endpoint,
+        source.finalCredentials.map(_.toProvider),
+        source.region,
+        removeConsumedCapacityInterceptors(source.removeConsumedCapacity),
+        source.alternatorSettings
+      )
+    ) { client =>
+      Try(client.describeTable(DescribeTableRequest.builder().tableName(appName).build())) match {
+        case Success(_)                            => true
+        case Failure(_: ResourceNotFoundException) => false
+        case Failure(other) =>
+          throw new RuntimeException(s"Failed to check for the lease table '$appName'", other)
       }
     }
 
@@ -738,15 +769,25 @@ object DynamoUtils {
     creds: Option[AwsCredentialsProvider],
     region: Option[String],
     interceptors: Seq[ExecutionInterceptor],
-    alternatorSettings: Option[AlternatorSettings] = None
+    alternatorSettings: Option[AlternatorSettings] = None,
+    maxConnectionsDefault: Option[Int] = None
   ): DynamoDbClient = {
     val baseBuilder: DynamoDbClientBuilder =
       alternatorSettings match {
         case Some(settings) =>
           val altBuilder = AlternatorDynamoDbClient.builder()
           applyAlternatorSettings(altBuilder, settings)
+          if (settings.maxConnections.isEmpty)
+            maxConnectionsDefault.foreach(altBuilder.withMaxConnections(_))
           altBuilder
-        case None => DynamoDbClient.builder()
+        case None =>
+          val plain = DynamoDbClient.builder()
+          maxConnectionsDefault.foreach { n =>
+            plain.httpClientBuilder(
+              software.amazon.awssdk.http.apache.ApacheHttpClient.builder().maxConnections(n)
+            )
+          }
+          plain
       }
     val builder =
       AwsUtils.configureClientBuilder(baseBuilder, endpoint, region, creds)

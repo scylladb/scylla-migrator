@@ -37,8 +37,9 @@ class KinesisDynamoDBInputDStream[T: ClassTag](
       dynamoDBCreds   = None,
       cloudWatchCreds = None,
       // KCL's default (DETAILED) publishes per-shard CloudWatch metrics; a DynamoDB
-      // Stream has thousands of short-lived shards, which makes that costly.
-      MetricsLevel.NONE,
+      // Stream has thousands of short-lived shards, which makes that costly. Off unless
+      // `spark.scylla.kcl.metricsLevel` is set to NONE, SUMMARY or DETAILED.
+      KinesisDynamoDBInputDStream.metricsLevel(ssc),
       DEFAULT_METRICS_ENABLED_DIMENSIONS
     ) {
 
@@ -59,4 +60,15 @@ class KinesisDynamoDBInputDStream[T: ClassTag](
       metricsEnabledDimensions
     )
 
+}
+
+object KinesisDynamoDBInputDStream {
+  val MetricsLevelConf = "spark.scylla.kcl.metricsLevel"
+
+  private[kinesis] def metricsLevel(ssc: StreamingContext): MetricsLevel =
+    ssc.sparkContext.getConf.getOption(MetricsLevelConf) match {
+      case None => MetricsLevel.NONE
+      case Some(value) =>
+        MetricsLevel.fromName(value.trim.toUpperCase(java.util.Locale.ROOT))
+    }
 }

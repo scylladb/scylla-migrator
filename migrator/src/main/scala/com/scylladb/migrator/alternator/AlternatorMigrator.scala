@@ -129,8 +129,21 @@ object AlternatorMigrator {
           )
         )
         DynamoUtils.checkStreamPredates(streamedSource, exportTime)
-        if (!target.skipInitialSnapshotTransfer.contains(true))
-          checkDynamoStreamWindow(exportTime, "before the snapshot transfer")
+        // The replay starts at TRIM_HORIZON unless an earlier run left KCL leases to resume from,
+        // so the window matters for a streaming-only run too, unless it resumes from leases.
+        val resumesFromLeases =
+          target.skipInitialSnapshotTransfer.contains(true) &&
+            DynamoUtils.leaseTableExists(
+              streamedSource,
+              DynamoStreamReplication.defaultCheckpointAppName(
+                streamedSource,
+                StreamChangesSetting.DynamoDBStreams
+              )
+            )
+        if (resumesFromLeases)
+          log.info("Found the KCL lease table of an earlier run; resuming from its leases")
+        else
+          checkDynamoStreamWindow(exportTime, "before the stream replay")
       } else if (exportStartTime.isEmpty) {
         log.warn(
           "S3 export manifest does not contain 'exportTime' or 'startTime'; the Kinesis " +
