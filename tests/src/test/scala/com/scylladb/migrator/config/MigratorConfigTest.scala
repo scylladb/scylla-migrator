@@ -688,6 +688,46 @@ class MigratorConfigTest extends munit.FunSuite {
     )
   }
 
+  test("dynamodb-s3-export source with DynamoDB Streams and streamSource is accepted") {
+    val config =
+      """source:
+        |  type: dynamodb-s3-export
+        |  bucket: foobar
+        |  manifestKey: manifest.json
+        |  streamSource:
+        |    table: Src
+        |    region: us-east-1
+        |  tableDescription:
+        |    attributeDefinitions:
+        |      - name: id
+        |        type: S
+        |    keySchema:
+        |      - name: id
+        |        type: HASH
+        |target:
+        |  type: alternator
+        |  table: Dest
+        |  streamChanges:
+        |    type: dynamodb
+        |  endpoint:
+        |    host: http://10.0.0.1
+        |    port: 8000
+        |savepoints:
+        |  path: /tmp/savepoints
+        |  intervalSeconds: 300
+        |""".stripMargin
+
+    val result = yaml.parser
+      .parse(config)
+      .flatMap(_.as[MigratorConfig])
+
+    assert(result.isRight, s"Expected success but got: ${result}")
+    assertEquals(
+      result.toOption.get.target.asInstanceOf[TargetSettings.DynamoDBLike].streamChanges,
+      StreamChangesSetting.DynamoDBStreams
+    )
+  }
+
   test("alternator source with streamChanges false is accepted") {
     val config =
       """source:

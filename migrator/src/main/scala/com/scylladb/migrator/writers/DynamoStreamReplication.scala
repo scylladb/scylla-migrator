@@ -10,6 +10,7 @@ import com.scylladb.migrator.config.{
   TargetSettings
 }
 import org.apache.logging.log4j.LogManager
+import org.apache.spark.HashPartitioner
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.streaming.StreamingContext
@@ -21,19 +22,25 @@ import org.apache.spark.streaming.kinesis.{
 }
 import org.apache.spark.util.LongAccumulator
 import com.scylladb.migrator.DynamoUtils
+import software.amazon.awssdk.core.exception.SdkClientException
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient
+import software.amazon.awssdk.services.dynamodb.model.DynamoDbException
 import software.amazon.awssdk.services.dynamodb.model.{
   AttributeValue => AttributeValueV2,
   DeleteItemRequest,
+  ProvisionedThroughputExceededException,
   PutItemRequest,
+  RequestLimitExceededException,
   TableDescription
 }
 
 import java.security.MessageDigest
 import java.time.Instant
 import java.util
-import java.util.Date
+import java.util.{ Base64, Date }
+import java.util.concurrent.ConcurrentHashMap
 import scala.jdk.CollectionConverters._
-import scala.util.Using
+import scala.util.{ Try, Using }
 
 object DynamoStreamReplication {
   val log = LogManager.getLogger("com.scylladb.migrator.writers.DynamoStreamReplication")
@@ -84,6 +91,10 @@ object DynamoStreamReplication {
       spark.sparkContext.longAccumulator("migrator.deleteCount")
     val droppedRecordsCount: LongAccumulator =
       spark.sparkContext.longAccumulator("migrator.droppedRecords")
+    val supersededCount: LongAccumulator =
+      spark.sparkContext.longAccumulator("migrator.supersededChanges")
+    val rejectedWriteCount: LongAccumulator =
+      spark.sparkContext.longAccumulator("migrator.rejectedWrites")
   }
 
   /** Apply a stream of decoded source changes to the target DynamoDB table within a Spark
@@ -99,6 +110,15 @@ object DynamoStreamReplication {
     * structurally: there is no convenience overload that accepts fewer arguments and silently leaks
     * on every call. (Finding ARCH-4 of the cross-model review — the previous 4-arg overload encoded
     * this invariant only in prose, which is fragile to future test or refactor changes.)
+    *
+    * Within a batch, only the latest change to each target item is applied. "Latest" is the
+    * position in `msgs`: the receiver stores records in the order each shard returned them, and all
+    * changes to one item come from the same shard, so a later partition (or a later offset in the
+    * same partition) holds the newer change. After that reduction every remaining change touches a
+    * distinct item, so the writes are spread over all the executor cores and run concurrently.
+    * Batches still run one at a time, which keeps the order across batches. (Previously each
+    * receiver block was written by one task, one item at a time, so the write rate was capped by
+    * the handful of blocks a batch holds, not by the cluster size.)
     */
   private[writers] def run(
     msgs: RDD[Option[StreamChange]],
@@ -107,40 +127,69 @@ object DynamoStreamReplication {
     targetTableDesc: TableDescription,
     metrics: Metrics
   )(implicit spark: SparkSession): Unit = {
-    val rdd = msgs.flatMap(_.toSeq)
     val putCount = metrics.putCount
     val deleteCount = metrics.deleteCount
+    val supersededCount = metrics.supersededCount
+    val rejectedCount = metrics.rejectedWriteCount
     val keyAttributeNames = targetTableDesc.keySchema.asScala.map(_.attributeName).toSet
 
-    rdd.foreachPartition { partition =>
-      if (partition.nonEmpty) {
-        Using.resource(
-          DynamoUtils.buildDynamoClient(
-            target.endpoint,
-            target.finalCredentials.map(_.toProvider),
-            target.region,
-            DynamoUtils.removeConsumedCapacityInterceptors(target.removeConsumedCapacity),
-            target.alternatorSettings
+    // Nothing to write in most batches of a quiet stream: don't schedule a shuffle for them.
+    val inputCount =
+      msgs.mapPartitions(changes => Iterator.single(changes.count(_.isDefined).toLong)).sum().toLong
+    if (inputCount == 0L) {
+      log.debug("No changes to apply")
+      return
+    }
+    val appliedBefore = putCount.sum + deleteCount.sum
+
+    // Sized from the batch: up to 4 partitions per core, so that the core held by the receiver and
+    // uneven hashing don't leave a few tasks running after the rest of the batch is done, but never
+    // more than one partition per MinChangesPerPartition changes.
+    val maxPartitions = 4 * math.max(1, spark.sparkContext.defaultParallelism)
+    val partitioner = new HashPartitioner(
+      math.max(
+        1,
+        math
+          .min(
+            maxPartitions.toLong,
+            (inputCount + MinChangesPerPartition - 1) / MinChangesPerPartition
           )
-        ) { client =>
-          partition.foreach { case StreamChange(item, op) =>
+          .toInt
+      )
+    )
+
+    val latestPerItem = msgs
+      .mapPartitionsWithIndex { (partitionIndex, changes) =>
+        changes.flatMap(_.iterator).zipWithIndex.map { case (change, offset) =>
+          val position = (partitionIndex.toLong << 32) | offset.toLong
+          // A change without a complete key is never merged with another one.
+          val itemKey = targetKey(change.item, renamesMap, keyAttributeNames).toRight(position)
+          itemKey -> (position -> change)
+        }
+      }
+      .reduceByKey(
+        partitioner,
+        (a: (Long, StreamChange), b: (Long, StreamChange)) => if (a._1 >= b._1) a else b
+      )
+
+    latestPerItem.foreachPartition { partition =>
+      if (partition.nonEmpty) {
+        withTargetClient(target) { client =>
+          partition.foreach { case (_, (_, StreamChange(item, op))) =>
             val itemConverted = item.asScala.map { case (k, v) =>
               k -> AttributeValueUtils.fromV1(v)
             }.asJava
-
             op match {
               case OpType.Put =>
                 putCount.add(1)
                 val finalItem = itemConverted.asScala.map { case (key, value) =>
                   renamesMap.getOrElse(key, key) -> value
                 }.asJava
-                try
+                withRetries(s"put item into ${target.table}", rejectedCount) {
                   client.putItem(
                     PutItemRequest.builder().tableName(target.table).item(finalItem).build()
                   )
-                catch {
-                  case e: Exception =>
-                    log.error(s"Failed to put item into ${target.table}", e)
+                  ()
                 }
               case OpType.Delete =>
                 deleteCount.add(1)
@@ -148,19 +197,23 @@ object DynamoStreamReplication {
                   .map { case (key, value) => renamesMap.getOrElse(key, key) -> value }
                   .filter { case (key, _) => keyAttributeNames.contains(key) }
                   .asJava
-                try
+                withRetries(s"delete item from ${target.table}", rejectedCount) {
                   client.deleteItem(
                     DeleteItemRequest.builder().tableName(target.table).key(keyToDelete).build()
                   )
-                catch {
-                  case e: Exception =>
-                    log.error(s"Failed to delete item from ${target.table}", e)
+                  ()
                 }
             }
           }
         }
       }
     }
+
+    // Input minus output, computed here on the driver rather than in a transformation, where Spark
+    // would count a retried or speculative task again. (The put/delete counters are updated in an
+    // action, which Spark counts once per task.) Changes without a complete key are never merged,
+    // so every change that is not applied was superseded by a later one.
+    supersededCount.add(inputCount - (putCount.sum + deleteCount.sum - appliedBefore))
 
     if (putCount.value > 0 || deleteCount.value > 0) {
       log.info(
@@ -169,6 +222,8 @@ object DynamoStreamReplication {
            |  - ${putCount.value} items to UPSERT
            |  - ${deleteCount.value} items to DELETE
            |  - ${metrics.droppedRecordsCount.value} Kinesis records dropped by deserialization (lifetime total)
+           |  - ${metrics.rejectedWriteCount.value} changes rejected by the target and skipped (lifetime total)
+           |  - ${supersededCount.value} changes skipped because a later change to the same item was in the same batch (lifetime total)
            |""".stripMargin
       )
     } else {
@@ -177,6 +232,123 @@ object DynamoStreamReplication {
       log.debug("No changes to apply")
     }
   }
+
+  /** Fewer changes than this per partition don't justify another task. */
+  private val MinChangesPerPartition = 50
+
+  private val MaxWriteAttempts = 6
+
+  /** Run one write, retrying with exponential backoff (and jitter) when the target throttles it, is
+    * briefly unavailable, or can't be reached (`SdkClientException`: connection reset or refused,
+    * timeout acquiring a connection). The SDK retries a few times by itself.
+    *
+    * What happens when a write still fails:
+    *   - the target rejected it for a reason that retrying can't change (a 4xx such as
+    *     `ValidationException`: item over 400 KB, a value the target refuses): it is logged,
+    *     counted in `rejected` and skipped, so one bad item doesn't stop the replication;
+    *   - the retries ran out on a transient error: the exception is rethrown and the migrator
+    *     fails. That does NOT guarantee the change is replayed on restart: the receiver checkpoints
+    *     the sequence numbers it has stored, not the ones that have been applied, so a change from
+    *     a failed batch may already be checkpointed.
+    */
+  private def withRetries(what: String, rejected: LongAccumulator)(f: => Unit): Unit = {
+    var attempt = 1
+    var done = false
+    while (!done)
+      try {
+        f
+        done = true
+      } catch {
+        case e: Exception if attempt < MaxWriteAttempts && isTransient(e) =>
+          val delayMs = (100L << attempt) + scala.util.Random.nextInt(100)
+          log.warn(
+            s"Failed to $what (attempt $attempt/$MaxWriteAttempts): ${e.getMessage}; retrying in $delayMs ms"
+          )
+          Thread.sleep(delayMs)
+          attempt += 1
+        case e: DynamoDbException if !isTransient(e) =>
+          rejected.add(1)
+          log.error(s"The target rejected a write; skipping this change. Failed to $what", e)
+          done = true
+        case e: Exception =>
+          log.error(s"Failed to $what", e)
+          throw e
+      }
+  }
+
+  /** Throttling, server-side errors, and client-side errors such as connection failures. */
+  private def isTransient(e: Exception): Boolean = e match {
+    case d: DynamoDbException =>
+      d.isInstanceOf[ProvisionedThroughputExceededException] ||
+      d.isInstanceOf[RequestLimitExceededException] ||
+      d.isThrottlingException ||
+      d.statusCode >= 500
+    case _: SdkClientException => true
+    case _                     => false
+  }
+
+  /** The target item a change applies to: its key attributes (after renames), sorted by name, each
+    * value tagged with its type. `None` if the change lacks one of the key attributes.
+    */
+  private def targetKey(
+    item: DynamoItem,
+    renamesMap: Map[String, String],
+    keyAttributeNames: Set[String]
+  ): Option[List[(String, String)]] = {
+    val parts = item.asScala.toList.flatMap { case (name, value) =>
+      val renamed = renamesMap.getOrElse(name, name)
+      if (!keyAttributeNames.contains(renamed)) None
+      else
+        Option(value.getS)
+          .map("S:" + _)
+          .orElse(
+            Option(value.getN)
+              .map(n => "N:" + new java.math.BigDecimal(n).stripTrailingZeros.toPlainString)
+          )
+          .orElse(Option(value.getB).map { b =>
+            val bytes = new Array[Byte](b.remaining)
+            b.duplicate().get(bytes)
+            "B:" + Base64.getEncoder.encodeToString(bytes)
+          })
+          .map(renamed -> _)
+    }
+    if (parts.size == keyAttributeNames.size) Some(parts.sortBy(_._1)) else None
+  }
+
+  /** One client per target per executor JVM, shared by all the tasks and batches it runs, instead
+    * of one per partition per batch (which also churned through ephemeral ports: "Cannot assign
+    * requested address"). Not used with `assumeRole` credentials, because those are temporary and
+    * resolved when the client is built.
+    */
+  private lazy val targetClients = {
+    val clients = new ConcurrentHashMap[TargetSettings.DynamoDBLike, DynamoDbClient]()
+    Runtime.getRuntime.addShutdownHook(new Thread(() => {
+      clients.values.asScala.foreach(c => Try(c.close()))
+      clients.clear()
+    }))
+    clients
+  }
+
+  private def buildTargetClient(target: TargetSettings.DynamoDBLike): DynamoDbClient =
+    DynamoUtils.buildDynamoClient(
+      target.endpoint,
+      target.finalCredentials.map(_.toProvider),
+      target.region,
+      DynamoUtils.removeConsumedCapacityInterceptors(target.removeConsumedCapacity),
+      target.alternatorSettings,
+      // One connection per core that can write at the same time, with the SDK's default (50) as a
+      // floor; a pool smaller than the task count makes tasks time out acquiring a connection.
+      maxConnectionsDefault = Some(math.max(50, Runtime.getRuntime.availableProcessors))
+    )
+
+  private def withTargetClient[A](target: TargetSettings.DynamoDBLike)(f: DynamoDbClient => A): A =
+    if (target.credentials.exists(_.assumeRole.isDefined))
+      Using.resource(buildTargetClient(target))(f)
+    else
+      f(
+        targetClients
+          .computeIfAbsent(target, (t: TargetSettings.DynamoDBLike) => buildTargetClient(t))
+      )
 
   /** Build the streaming DStream that replays source changes into `target` once the initial
     * snapshot has completed. Dispatches on [[TargetSettings.DynamoDB.streamChanges]]:
@@ -289,6 +461,9 @@ object DynamoStreamReplication {
         log.info(s"Kinesis KCL application (checkpoint) name: $appName")
 
         val metrics = new Metrics(spark)
+        // The message handler runs on the receivers, so Spark serializes it; capture only the
+        // accumulator (Metrics itself is not Serializable).
+        val droppedRecordsCount = metrics.droppedRecordsCount
 
         // Option A's defining choice: use Spark's built-in KinesisInputDStream rather than a
         // custom receiver. We buildWithMessageHandler so the DStream element type is already
@@ -313,7 +488,7 @@ object DynamoStreamReplication {
             // Count silent drops so a stream full of malformed KDS payloads surfaces in the
             // per-batch log line instead of vanishing into the void.
             val parsed = KinesisJsonDeserializer.parseRecord(rec)
-            if (parsed.isEmpty) metrics.droppedRecordsCount.add(1)
+            if (parsed.isEmpty) droppedRecordsCount.add(1)
             parsed
           }
           .foreachRDD { msgs =>
@@ -342,7 +517,7 @@ object DynamoStreamReplication {
     *   - Old `_<millis>` lease tables are orphaned after the upgrade — they continue to bill in
     *     DynamoDB and must be deleted manually. Documented in stream-changes.rst.
     */
-  private[writers] def defaultCheckpointAppName(
+  private[migrator] def defaultCheckpointAppName(
     src: SourceSettings.DynamoDB,
     streaming: StreamChangesSetting
   ): String = streaming match {
