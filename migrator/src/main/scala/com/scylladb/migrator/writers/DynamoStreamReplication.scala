@@ -22,6 +22,7 @@ import org.apache.spark.streaming.kinesis.{
 }
 import org.apache.spark.util.LongAccumulator
 import com.scylladb.migrator.DynamoUtils
+import software.amazon.awssdk.core.exception.SdkClientException
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient
 import software.amazon.awssdk.services.dynamodb.model.DynamoDbException
 import software.amazon.awssdk.services.dynamodb.model.{
@@ -92,6 +93,8 @@ object DynamoStreamReplication {
       spark.sparkContext.longAccumulator("migrator.droppedRecords")
     val supersededCount: LongAccumulator =
       spark.sparkContext.longAccumulator("migrator.supersededChanges")
+    val rejectedWriteCount: LongAccumulator =
+      spark.sparkContext.longAccumulator("migrator.rejectedWrites")
   }
 
   /** Apply a stream of decoded source changes to the target DynamoDB table within a Spark
@@ -127,6 +130,7 @@ object DynamoStreamReplication {
     val putCount = metrics.putCount
     val deleteCount = metrics.deleteCount
     val supersededCount = metrics.supersededCount
+    val rejectedCount = metrics.rejectedWriteCount
     val keyAttributeNames = targetTableDesc.keySchema.asScala.map(_.attributeName).toSet
 
     // Nothing to write in most batches of a quiet stream: don't schedule a shuffle for them.
@@ -181,10 +185,11 @@ object DynamoStreamReplication {
                 val finalItem = itemConverted.asScala.map { case (key, value) =>
                   renamesMap.getOrElse(key, key) -> value
                 }.asJava
-                withRetries(s"put item into ${target.table}") {
+                withRetries(s"put item into ${target.table}", rejectedCount) {
                   client.putItem(
                     PutItemRequest.builder().tableName(target.table).item(finalItem).build()
                   )
+                  ()
                 }
               case OpType.Delete =>
                 deleteCount.add(1)
@@ -192,10 +197,11 @@ object DynamoStreamReplication {
                   .map { case (key, value) => renamesMap.getOrElse(key, key) -> value }
                   .filter { case (key, _) => keyAttributeNames.contains(key) }
                   .asJava
-                withRetries(s"delete item from ${target.table}") {
+                withRetries(s"delete item from ${target.table}", rejectedCount) {
                   client.deleteItem(
                     DeleteItemRequest.builder().tableName(target.table).key(keyToDelete).build()
                   )
+                  ()
                 }
             }
           }
@@ -216,6 +222,7 @@ object DynamoStreamReplication {
            |  - ${putCount.value} items to UPSERT
            |  - ${deleteCount.value} items to DELETE
            |  - ${metrics.droppedRecordsCount.value} Kinesis records dropped by deserialization (lifetime total)
+           |  - ${metrics.rejectedWriteCount.value} changes rejected by the target and skipped (lifetime total)
            |  - ${supersededCount.value} changes skipped because a later change to the same item was in the same batch (lifetime total)
            |""".stripMargin
       )
@@ -231,36 +238,54 @@ object DynamoStreamReplication {
 
   private val MaxWriteAttempts = 6
 
-  /** Run one write, retrying with exponential backoff (and jitter) when the target throttles it or
-    * is briefly unavailable. The SDK retries a few times by itself; once these attempts run out the
-    * exception is rethrown, so the task, the batch and the migrator fail instead of the change
-    * being dropped and checkpointed past.
+  /** Run one write, retrying with exponential backoff (and jitter) when the target throttles it, is
+    * briefly unavailable, or can't be reached (`SdkClientException`: connection reset or refused,
+    * timeout acquiring a connection). The SDK retries a few times by itself.
+    *
+    * What happens when a write still fails:
+    *   - the target rejected it for a reason that retrying can't change (a 4xx such as
+    *     `ValidationException`: item over 400 KB, a value the target refuses): it is logged,
+    *     counted in `rejected` and skipped, so one bad item doesn't stop the replication;
+    *   - the retries ran out on a transient error: the exception is rethrown and the migrator
+    *     fails. That does NOT guarantee the change is replayed on restart: the receiver checkpoints
+    *     the sequence numbers it has stored, not the ones that have been applied, so a change from
+    *     a failed batch may already be checkpointed.
     */
-  private def withRetries[A](what: String)(f: => A): A = {
+  private def withRetries(what: String, rejected: LongAccumulator)(f: => Unit): Unit = {
     var attempt = 1
-    var result: Option[A] = None
-    while (result.isEmpty)
-      try result = Some(f)
-      catch {
-        case e: DynamoDbException if attempt < MaxWriteAttempts && isRetryable(e) =>
+    var done = false
+    while (!done)
+      try {
+        f
+        done = true
+      } catch {
+        case e: Exception if attempt < MaxWriteAttempts && isTransient(e) =>
           val delayMs = (100L << attempt) + scala.util.Random.nextInt(100)
           log.warn(
             s"Failed to $what (attempt $attempt/$MaxWriteAttempts): ${e.getMessage}; retrying in $delayMs ms"
           )
           Thread.sleep(delayMs)
           attempt += 1
+        case e: DynamoDbException if !isTransient(e) =>
+          rejected.add(1)
+          log.error(s"The target rejected a write; skipping this change. Failed to $what", e)
+          done = true
         case e: Exception =>
           log.error(s"Failed to $what", e)
           throw e
       }
-    result.get
   }
 
-  private def isRetryable(e: DynamoDbException): Boolean =
-    e.isInstanceOf[ProvisionedThroughputExceededException] ||
-      e.isInstanceOf[RequestLimitExceededException] ||
-      e.isThrottlingException ||
-      e.statusCode >= 500
+  /** Throttling, server-side errors, and client-side errors such as connection failures. */
+  private def isTransient(e: Exception): Boolean = e match {
+    case d: DynamoDbException =>
+      d.isInstanceOf[ProvisionedThroughputExceededException] ||
+      d.isInstanceOf[RequestLimitExceededException] ||
+      d.isThrottlingException ||
+      d.statusCode >= 500
+    case _: SdkClientException => true
+    case _                     => false
+  }
 
   /** The target item a change applies to: its key attributes (after renames), sorted by name, each
     * value tagged with its type. `None` if the change lacks one of the key attributes.

@@ -230,13 +230,15 @@ When the source is a DynamoDB S3 export (``type: dynamodb-s3-export``), the expo
 * The live table must already have a ``NEW_IMAGE`` or ``NEW_AND_OLD_IMAGES`` stream that was created before the export. The migrator reuses it and never calls ``UpdateTable``; it fails if the table has no stream, if the stream is newer than the export (because the changes in between are in neither), or if the stream's creation time can't be read.
 * The replay starts at ``TRIM_HORIZON``, and DynamoDB Streams keeps records for 24 hours. The migrator fails before starting the replay, and again after the snapshot transfer, if ``exportTime`` is more than 23 hours old. A streaming-only run (``skipInitialSnapshotTransfer: true``) is checked too, unless the KCL lease table of an earlier run exists, in which case it resumes from those leases. Export, transfer and stream start must therefore fit in that window; otherwise use Kinesis.
 * ``TRIM_HORIZON`` also replays up to 24 hours of changes made *before* the export over the snapshot. The stream delivers each item's changes in order, so the item converges to its latest value once the replay passes ``exportTime``.
-* The KCL lease table is ``migrator_<table>``. Delete it before re-running, or the replay resumes from its checkpoints.
+* The KCL lease table is ``migrator_<table>``. A run that transfers the snapshot fails if the table exists (the replay would resume from the old checkpoints and lose the changes since the export): delete it before re-running. A streaming-only run (``skipInitialSnapshotTransfer: true``) resumes from it.
 * On a global table, the replication process already reads the stream. AWS recommends a single additional reader per shard.
 
 Write failures and tuning
 -------------------------
 
-Each change is written with retries and exponential backoff when the target throttles it. If the retries run out, the migrator fails rather than skipping the change, and a restart resumes from the KCL leases. A target with provisioned capacity may need more write capacity during a replay burst.
+Each change is written with retries and exponential backoff when the target throttles it, returns a server error, or can't be reached. If the retries run out, the migrator fails. This does **not** guarantee that the failed changes are replayed on restart: the receiver checkpoints the sequence numbers it has *stored*, not the ones that have been *applied*, so a change from a failed batch may already be checkpointed. A target with provisioned capacity may need more write capacity during a replay burst.
+
+A write that the target rejects for a reason retrying can't change (for example a ``ValidationException`` for an item over 400 KB) is logged, counted ("changes rejected by the target" in the per-batch log) and skipped, so one bad item doesn't stop the replication.
 
 If a plain DynamoDB source table already has a stream, the migrator reuses it and the replay starts at ``TRIM_HORIZON``, so up to 24 hours of changes made before the snapshot scan are applied again after it (the migrator logs a warning). Items converge to their latest value once the replay catches up.
 

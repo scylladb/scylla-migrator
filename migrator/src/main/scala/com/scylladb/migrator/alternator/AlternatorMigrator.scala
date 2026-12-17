@@ -129,21 +129,32 @@ object AlternatorMigrator {
           )
         )
         DynamoUtils.checkStreamPredates(streamedSource, exportTime)
-        // The replay starts at TRIM_HORIZON unless an earlier run left KCL leases to resume from,
-        // so the window matters for a streaming-only run too, unless it resumes from leases.
-        val resumesFromLeases =
-          target.skipInitialSnapshotTransfer.contains(true) &&
-            DynamoUtils.leaseTableExists(
-              streamedSource,
-              DynamoStreamReplication.defaultCheckpointAppName(
-                streamedSource,
-                StreamChangesSetting.DynamoDBStreams
-              )
+        // With KCL leases from an earlier run the replay resumes from them instead of starting at
+        // TRIM_HORIZON.
+        val leaseTable =
+          DynamoStreamReplication.defaultCheckpointAppName(
+            streamedSource,
+            StreamChangesSetting.DynamoDBStreams
+          )
+        val leasesExist = DynamoUtils.leaseTableExists(streamedSource, leaseTable)
+        if (target.skipInitialSnapshotTransfer.contains(true)) {
+          if (leasesExist)
+            log.info(s"Found the KCL lease table '$leaseTable'; resuming from its leases")
+          else
+            checkDynamoStreamWindow(exportTime, "before the stream replay")
+        } else {
+          // The snapshot rewrites the target to its state at exportTime, but the replay would
+          // resume from the old checkpoints: the changes in between would be overwritten and never
+          // replayed.
+          if (leasesExist)
+            throw new IllegalStateException(
+              s"The KCL lease table '$leaseTable' of an earlier run exists. A run that transfers " +
+                "the snapshot would resume the replay from its checkpoints instead of from the " +
+                "start of the stream, and the changes made since the export would be lost. Delete " +
+                "the lease table and retry, or set skipInitialSnapshotTransfer to resume."
             )
-        if (resumesFromLeases)
-          log.info("Found the KCL lease table of an earlier run; resuming from its leases")
-        else
-          checkDynamoStreamWindow(exportTime, "before the stream replay")
+          checkDynamoStreamWindow(exportTime, "before the snapshot transfer")
+        }
       } else if (exportStartTime.isEmpty) {
         log.warn(
           "S3 export manifest does not contain 'exportTime' or 'startTime'; the Kinesis " +
