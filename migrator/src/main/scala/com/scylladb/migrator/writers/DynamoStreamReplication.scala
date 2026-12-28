@@ -236,16 +236,31 @@ object DynamoStreamReplication {
   /** Fewer changes than this per partition don't justify another task. */
   private val MinChangesPerPartition = 50
 
-  private val MaxWriteAttempts = 6
+  /** About 4 minutes of backoff in total (the delay grows to a cap), so a short outage of the
+    * target doesn't stop the migrator.
+    */
+  private val MaxWriteAttempts = 15
+  private val MaxRetryDelayMs = 30000L
+
+  /** Error codes of a rejection that concerns one item only. Other 4xx errors (access denied,
+    * expired credentials, missing table, ...) reject every write, so they stop the migrator.
+    */
+  private val PerItemErrorCodes =
+    Set("ValidationException", "ItemCollectionSizeLimitExceededException")
+
+  private def isPerItemError(e: DynamoDbException): Boolean =
+    Option(e.awsErrorDetails).flatMap(d => Option(d.errorCode)).exists(PerItemErrorCodes.contains)
 
   /** Run one write, retrying with exponential backoff (and jitter) when the target throttles it, is
     * briefly unavailable, or can't be reached (`SdkClientException`: connection reset or refused,
     * timeout acquiring a connection). The SDK retries a few times by itself.
     *
     * What happens when a write still fails:
-    *   - the target rejected it for a reason that retrying can't change (a 4xx such as
-    *     `ValidationException`: item over 400 KB, a value the target refuses): it is logged,
+    *   - the target rejected that item for a reason that retrying can't change
+    *     (`ValidationException`: item over 400 KB, a value the target refuses): it is logged,
     *     counted in `rejected` and skipped, so one bad item doesn't stop the replication;
+    *   - any other error (access denied, expired credentials, missing table, ...) affects every
+    *     write: the exception is rethrown and the migrator fails;
     *   - the retries ran out on a transient error: the exception is rethrown and the migrator
     *     fails. That does NOT guarantee the change is replayed on restart: the receiver checkpoints
     *     the sequence numbers it has stored, not the ones that have been applied, so a change from
@@ -260,13 +275,14 @@ object DynamoStreamReplication {
         done = true
       } catch {
         case e: Exception if attempt < MaxWriteAttempts && isTransient(e) =>
-          val delayMs = (100L << attempt) + scala.util.Random.nextInt(100)
+          val delayMs = math.min(MaxRetryDelayMs, 100L << math.min(attempt, 20)) + scala.util.Random
+            .nextInt(100)
           log.warn(
             s"Failed to $what (attempt $attempt/$MaxWriteAttempts): ${e.getMessage}; retrying in $delayMs ms"
           )
           Thread.sleep(delayMs)
           attempt += 1
-        case e: DynamoDbException if !isTransient(e) =>
+        case e: DynamoDbException if isPerItemError(e) =>
           rejected.add(1)
           log.error(s"The target rejected a write; skipping this change. Failed to $what", e)
           done = true

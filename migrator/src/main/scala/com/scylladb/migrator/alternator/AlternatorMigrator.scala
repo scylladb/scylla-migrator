@@ -139,7 +139,11 @@ object AlternatorMigrator {
         val leasesExist = DynamoUtils.leaseTableExists(streamedSource, leaseTable)
         if (target.skipInitialSnapshotTransfer.contains(true)) {
           if (leasesExist)
-            log.info(s"Found the KCL lease table '$leaseTable'; resuming from its leases")
+            log.warn(
+              s"Found the KCL lease table '$leaseTable'; resuming from its leases. If the last " +
+                "run stopped more than 24 hours ago, the changes older than the stream's 24h " +
+                "retention are skipped without an error."
+            )
           else
             checkDynamoStreamWindow(exportTime, "before the stream replay")
         } else {
