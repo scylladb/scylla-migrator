@@ -23,6 +23,9 @@ on:
 env:
   TUTORIAL_DIR: docs/source/tutorials/dynamodb-to-scylladb-alternator
 
+permissions:
+  contents: read
+
 jobs:
   build:
     name: Build

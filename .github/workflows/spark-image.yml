@@ -9,6 +9,9 @@ on:
       - 'Makefile'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-and-push:
     name: Build and push Spark image

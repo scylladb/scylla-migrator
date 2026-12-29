@@ -18,6 +18,9 @@ on:
 env:
   BUILDKIT_PROGRESS: plain
 
+permissions:
+  contents: read
+
 jobs:
   publish:
     name: Build and push Docker image

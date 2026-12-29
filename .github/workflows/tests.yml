@@ -34,6 +34,9 @@ on:
       - 'tests/docker/**'
       - 'config*.yaml.example'
 
+permissions:
+  contents: read
+
 jobs:
   lint:
     name: Check formatting
