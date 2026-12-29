@@ -2,15 +2,26 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:recommended",
+    "helpers:pinGitHubActionDigests",
     ":semanticCommitTypeAll(chore)"
   ],
+  "commitBodyTable": true,
+  "prBodyTemplate": "{{{header}}}{{{table}}}{{{warnings}}}{{{notes}}}",
+  "prBodyColumns": ["Package", "Type", "Update", "Change", "Pending", "Release notes"],
+  "prBodyDefinitions": {"Release notes": "{{#each releases}}{{#if releaseNotes.url}}[{{{version}}}]({{{releaseNotes.url}}}) {{/if}}{{/each}}"},
   "enabledManagers": [
+    "github-actions",
     "pep621"
   ],
   "schedule": [
     "before 5am on monday"
   ],
   "packageRules": [
+    {
+      "matchManagers": ["github-actions"],
+      "schedule": ["* * * * 6"],
+      "minimumReleaseAge": "60 days"
+    },
     {
       "description": "Docs Python dependencies should be updated together, including transitive ones through lock file maintenance",
       "matchManagers": [
