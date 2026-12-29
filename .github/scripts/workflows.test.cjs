@@ -37,6 +37,15 @@ test('other Jira events retain their routes and reusable workflow authentication
   }
 });
 
+test('release build restores no shared cache', () => {
+  const release = yaml.load(readFileSync(join(__dirname, '../workflows/release.yaml'), 'utf8'));
+  for (const step of release.jobs.build.steps) {
+    assert.doesNotMatch(step.uses ?? '', /^(sbt\/setup-sbt|actions\/cache)/);
+    assert.equal(step.with?.cache, undefined);
+  }
+  const install = release.jobs.build.steps.find(step => step.name === 'Install sbt');
+  assert.match(install.run, /sha256sum --check/);
+});
 
 test('release keeps exact tag build, trusted publisher, artifact and Docker dependencies', () => {
   const release = yaml.load(readFileSync(join(__dirname, '../workflows/release.yaml'), 'utf8'));

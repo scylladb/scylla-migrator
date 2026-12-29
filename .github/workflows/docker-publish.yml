@@ -93,8 +93,7 @@ jobs:
           context: .
           file: Dockerfile.release
           push: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # No cache-from/cache-to: a poisoned shared cache must not reach a published image.
           tags: |
             scylladb/scylla-migrator:${{ steps.tags.outputs.version }}
             ${{ steps.tags.outputs.is_latest == 'true' && 'scylladb/scylla-migrator:latest' || '' }}
