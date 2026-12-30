@@ -116,12 +116,15 @@ object MigratorConfig {
               )
             case (s: SourceSettings.DynamoDBS3Export, t: TargetSettings.DynamoDBLike) =>
               t.streamChanges match {
-                case StreamChangesSetting.DynamoDBStreams =>
+                // The live table's existing DynamoDB Stream is read from TrimHorizon, which
+                // covers the export only while exportTime is within the stream's 24h retention;
+                // AlternatorMigrator checks that at run time.
+                case StreamChangesSetting.DynamoDBStreams if s.streamSource.isEmpty =>
                   Left(
                     DecodingFailure(
-                      "'streamChanges' with DynamoDB Streams is not supported when the source is a DynamoDB S3 export. " +
-                        "Use Kinesis Data Streams (`type: kinesis` and `streamArn`) together with `source.streamSource` " +
-                        "for the live DynamoDB table instead. See docs/source/stream-changes.rst.",
+                      "When the source is dynamodb-s3-export and target streamChanges uses DynamoDB Streams, " +
+                        "`source.streamSource` must be set to the live DynamoDB table whose stream should be replayed. " +
+                        "See docs/source/stream-changes.rst.",
                       cursor.history
                     )
                   )

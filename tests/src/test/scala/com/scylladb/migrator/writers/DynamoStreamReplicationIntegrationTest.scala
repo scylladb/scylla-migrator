@@ -278,4 +278,88 @@ class DynamoStreamReplicationIntegrationTest extends MigratorSuiteWithDynamoDBLo
         "rewrite an attribute just because its name coincides with the legacy sentinel."
     )
   }
+
+  /** Within a batch only the latest change per item is applied, where "latest" is the position in
+    * the RDD (partition index, then offset), and the result does not depend on how the writes are
+    * spread over tasks.
+    */
+  withTable("DynamoStreamReplicationIntegrationTest_Order").test(
+    "applies the latest change per item across partitions"
+  ) { _ =>
+    val orderTable = "DynamoStreamReplicationIntegrationTest_Order"
+    targetAlternator().createTable(
+      CreateTableRequest
+        .builder()
+        .tableName(orderTable)
+        .keySchema(
+          KeySchemaElement.builder().attributeName("id").keyType(KeyType.HASH).build(),
+          KeySchemaElement.builder().attributeName("n").keyType(KeyType.RANGE).build()
+        )
+        .attributeDefinitions(
+          AttributeDefinition
+            .builder()
+            .attributeName("id")
+            .attributeType(ScalarAttributeType.S)
+            .build(),
+          AttributeDefinition
+            .builder()
+            .attributeName("n")
+            .attributeType(ScalarAttributeType.N)
+            .build()
+        )
+        .provisionedThroughput(
+          ProvisionedThroughput.builder().readCapacityUnits(25L).writeCapacityUnits(25L).build()
+        )
+        .build()
+    )
+    targetAlternator()
+      .waiter()
+      .waitUntilTableExists(DescribeTableRequest.builder().tableName(orderTable).build())
+
+    def key(id: String, n: String) =
+      Seq("id" -> new AttributeValueV1().withS(id), "n" -> new AttributeValueV1().withN(n))
+    def putV(id: String, n: String, v: String) =
+      put(key(id, n) :+ ("value" -> new AttributeValueV1().withS(v)): _*)
+
+    // Three partitions, i.e. three receiver blocks in arrival order. "1" and "1.0" are the same
+    // number, so they address the same item.
+    val partitions: Seq[Seq[DynamoStreamReplication.StreamChange]] = Seq(
+      Seq(putV("a", "1", "a-first"), putV("b", "1", "b-first"), putV("c", "1", "c-only")) ++
+        (0 until 200).map(i => putV("bulk", i.toString, s"bulk-$i-old")),
+      Seq(delete(key("a", "1.0"): _*), putV("b", "1", "b-second"), putV("d", "1", "d-first")) ++
+        (0 until 200).map(i => putV("bulk", i.toString, s"bulk-$i")),
+      Seq(putV("a", "1", "a-last"), delete(key("d", "1"): _*), delete(key("b", "1"): _*))
+    )
+    val rdd: RDD[Option[DynamoStreamReplication.StreamChange]] =
+      spark.sparkContext
+        .parallelize(partitions, partitions.size)
+        .flatMap(_.map(Some(_)))
+
+    val targetSettings = TargetSettings.DynamoDB(
+      table                       = orderTable,
+      region                      = Some("eu-central-1"),
+      endpoint                    = Some(DynamoDBEndpoint("http://localhost", 8000)),
+      credentials                 = Some(AWSCredentials("dummy", "dummy", None)),
+      streamChanges               = StreamChangesSetting.Disabled,
+      skipInitialSnapshotTransfer = Some(true),
+      writeThroughput             = None,
+      throughputWritePercent      = None
+    )
+    val tableDesc = targetAlternator()
+      .describeTable(DescribeTableRequest.builder().tableName(orderTable).build())
+      .table()
+    val metrics = new DynamoStreamReplication.Metrics(spark)
+
+    DynamoStreamReplication.run(rdd, targetSettings, Map.empty[String, String], tableDesc, metrics)
+
+    val finalItems =
+      scanAll(targetAlternator(), orderTable).map(m => (m("id").s, m("n").n) -> m("value").s).toMap
+    assertEquals(finalItems.size, 202)
+    assertEquals(finalItems(("a", "1")), "a-last")
+    assertEquals(finalItems(("c", "1")), "c-only")
+    assert(!finalItems.contains(("b", "1")))
+    assert(!finalItems.contains(("d", "1")))
+    (0 until 200).foreach(i => assertEquals(finalItems(("bulk", i.toString)), s"bulk-$i"))
+    assertEquals(metrics.supersededCount.value.longValue, 205L)
+  }
 }
