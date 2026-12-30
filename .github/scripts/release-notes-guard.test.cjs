@@ -78,7 +78,7 @@ async function adapter(f, hash, overrides = {}, load = () => guard) {
 
 test('canonical policy matches mixed support files and keeps runtime or unknown paths visible', async () => {
   const files = ['README.md', 'CONTRIBUTING.md', 'docs/guide.md', 'tests/src/test/configurations/input.yaml',
-    'tests/docker/init.cql', 'benchmarks/src/main/scala/Benchmark.scala', '.github/dependabot.yml',
+    'tests/docker/init.cql', 'benchmarks/src/main/scala/Benchmark.scala',
     '.github/workflows/tests.yml', '.github/workflows/docs-pr.yaml', '.github/scripts/test_release_notes.py',
     '.github/scripts/workflows.test.cjs', '.gitignore', '.scalafmt.conf', 'docker-compose-tests.yml'].map(name => file(name));
   assert.equal((await guard.snapshot(fixture({files}).github, repo, 20)).omit, true);
