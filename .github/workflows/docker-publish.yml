@@ -18,6 +18,9 @@ on:
 env:
   BUILDKIT_PROGRESS: plain
 
+permissions:
+  contents: read
+
 jobs:
   publish:
     name: Build and push Docker image
@@ -48,6 +51,7 @@ jobs:
 
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
+          persist-credentials: false
           ref: ${{ steps.resolve.outputs.git_tag }}
           fetch-depth: 0
           fetch-tags: true
@@ -89,8 +93,7 @@ jobs:
           context: .
           file: Dockerfile.release
           push: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # No cache-from/cache-to: a poisoned shared cache must not reach a published image.
           tags: |
             scylladb/scylla-migrator:${{ steps.tags.outputs.version }}
             ${{ steps.tags.outputs.is_latest == 'true' && 'scylladb/scylla-migrator:latest' || '' }}

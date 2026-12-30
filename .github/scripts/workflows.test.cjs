@@ -14,29 +14,39 @@ const routes = (action, label) => Object.entries(workflow.jobs).filter(([, job])
     action: action.toLowerCase(), label: {name: label?.toLowerCase()}
   }})).map(([name]) => name);
 
-test('Jira callers filter only exact omission-label add/remove events', () => {
-  for (const [action, job] of [['labeled', 'jira-sync-add-label'], ['unlabeled', 'jira-sync-remove-label']]) {
+test('Jira caller filters only exact omission-label add/remove events', () => {
+  for (const action of ['labeled', 'unlabeled']) {
     for (const label of ['omit-from-release-notes', 'Omit-from-release-notes', 'OMIT-FROM-RELEASE-NOTES']) {
       assert.deepEqual(routes(action, label), []);
     }
     for (const label of ['bug', 'omit-from-release-notes-extra', 'OMIT-FROM-RELEASE-NOTES-extra']) {
-      assert.deepEqual(routes(action, label), [job]);
+      assert.deepEqual(routes(action, label), ['jira-sync']);
     }
   }
 });
 
-test('other Jira events retain their routes and reusable workflow authentication', () => {
-  for (const [action, job] of [['opened', 'jira-sync-pr-opened'], ['edited', 'jira-sync-pr-opened'],
-    ['ready_for_review', 'jira-sync-in-review'], ['review_requested', 'jira-sync-in-review'],
-    ['closed', 'jira-sync-pr-closed']]) {
-    assert.deepEqual(routes(action), [job]);
+test('other Jira events reach the pinned shared workflow with its authentication', () => {
+  for (const action of ['opened', 'edited', 'ready_for_review', 'review_requested', 'closed']) {
+    assert.ok(workflow.on.pull_request_target.types.includes(action));
+    assert.deepEqual(routes(action), ['jira-sync']);
   }
-  for (const job of Object.values(workflow.jobs)) {
-    assert.match(job.uses, /^scylladb\/github-automation\/\.github\/workflows\/main_jira_sync_.*\.yml@main$/);
-    assert.equal(job.secrets.caller_jira_auth, '${{ secrets.USER_AND_KEY_FOR_JIRA_AUTOMATION }}');
-  }
+  const job = workflow.jobs['jira-sync'];
+  // The shared workflow selects the Jira transition from the event action.
+  assert.equal(job.with.caller_action, '${{ github.event.action }}');
+  assert.match(job.uses,
+    /^scylladb\/github-automation\/\.github\/workflows\/main_pr_events_jira_sync\.yml@[0-9a-f]{40}$/);
+  assert.equal(job.secrets.caller_jira_auth, '${{ secrets.USER_AND_KEY_FOR_JIRA_AUTOMATION }}');
 });
 
+test('release build restores no shared cache', () => {
+  const release = yaml.load(readFileSync(join(__dirname, '../workflows/release.yaml'), 'utf8'));
+  for (const step of release.jobs.build.steps) {
+    assert.doesNotMatch(step.uses ?? '', /^(sbt\/setup-sbt|actions\/cache)/);
+    assert.equal(step.with?.cache, undefined);
+  }
+  const install = release.jobs.build.steps.find(step => step.name === 'Install sbt');
+  assert.match(install.run, /sha256sum --check/);
+});
 
 test('release keeps exact tag build, trusted publisher, artifact and Docker dependencies', () => {
   const release = yaml.load(readFileSync(join(__dirname, '../workflows/release.yaml'), 'utf8'));

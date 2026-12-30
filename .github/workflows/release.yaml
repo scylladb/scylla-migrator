@@ -36,8 +36,18 @@ jobs:
         with:
           java-version: 17
           distribution: temurin
-          cache: sbt
-      - uses: sbt/setup-sbt@af116cce31c00823d3903ce687f9cda3a4f19f1b # v1.2.1
+      # sbt/setup-sbt always restores sbt from the shared Actions cache, so the
+      # release build downloads it and checks its digest instead.
+      - name: Install sbt
+        env:
+          SBT_VERSION: 1.12.11
+          SBT_SHA256: 79930e2d63cbed0e8fd6e4399dca57da86a33a1840f3cdc353f6a62446ccb1b9
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/sbt.zip" \
+            "https://github.com/sbt/sbt/releases/download/v${SBT_VERSION}/sbt-${SBT_VERSION}.zip"
+          echo "${SBT_SHA256}  $RUNNER_TEMP/sbt.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/sbt.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/sbt/bin" >> "$GITHUB_PATH"
       - name: Build
         run: make build
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

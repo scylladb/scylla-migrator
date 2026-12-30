@@ -2,15 +2,40 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:recommended",
+    "helpers:pinGitHubActionDigests",
     ":semanticCommitTypeAll(chore)"
   ],
+  "commitBodyTable": true,
+  "prBodyTemplate": "{{{header}}}{{{table}}}{{{warnings}}}{{{notes}}}",
+  "prBodyColumns": ["Package", "Type", "Update", "Change", "Pending", "Release notes"],
+  "prBodyDefinitions": {"Release notes": "{{#each releases}}{{#if releaseNotes.url}}[{{{version}}}]({{{releaseNotes.url}}}) {{/if}}{{/each}}"},
   "enabledManagers": [
+    "github-actions",
     "pep621"
   ],
   "schedule": [
     "before 5am on monday"
   ],
   "packageRules": [
+    {
+      "matchManagers": ["github-actions"],
+      "schedule": ["* * * * 6"],
+      "minimumReleaseAge": "60 days"
+    },
+    {
+      "description": "Our own actions and shared workflows: no wait and no schedule. Their pins follow a branch, so each new commit would restart the wait.",
+      "matchManagers": ["github-actions"],
+      "matchPackageNames": ["scylladb/**"],
+      "schedule": ["at any time"],
+      "minimumReleaseAge": null
+    },
+    {
+      "description": "Our own Docker images, for example ScyllaDB: no wait and no schedule.",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["scylladb/**"],
+      "schedule": ["at any time"],
+      "minimumReleaseAge": null
+    },
     {
       "description": "Docs Python dependencies should be updated together, including transitive ones through lock file maintenance",
       "matchManagers": [
