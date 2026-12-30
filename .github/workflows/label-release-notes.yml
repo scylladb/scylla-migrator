@@ -28,7 +28,7 @@ jobs:
       PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
     steps:
       - name: Require default-branch manual dispatch
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         with:
           script: |
             if (context.eventName === 'workflow_dispatch' &&
@@ -37,7 +37,7 @@ jobs:
             }
       - name: Confirm pull request target
         id: target
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         with:
           script: |
             const raw = process.env.PR_NUMBER;
@@ -63,7 +63,7 @@ jobs:
         id: install
       - name: Collect verified PR file snapshot
         id: guard
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         with:
           script: |
             const guard = require('./.github/scripts/release-notes-guard.cjs');
@@ -81,7 +81,7 @@ jobs:
           pr-number: ${{ env.PR_NUMBER }}
       - name: Verify classification or attempt omission-label cleanup
         if: always()
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         env:
           CONFIRMED_PR: ${{ steps.target.outputs.confirmed-pr }}
           TARGET_OUTCOME: ${{ steps.target.outcome }}
