@@ -133,7 +133,7 @@ jobs:
         run: make stop-services-scylla
       - name: Upload coverage report
         if: github.event_name == 'push'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-report-scylla
           path: |
@@ -181,7 +181,7 @@ jobs:
         run: make stop-services-scylla2026
       - name: Upload coverage report
         if: github.event_name == 'push'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-report-scylla2026
           path: |
@@ -249,7 +249,7 @@ jobs:
         run: make stop-services-dynamodb
       - name: Upload coverage report
         if: github.event_name == 'push'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-report-dynamodb-${{ matrix.name }}
           path: |
@@ -301,7 +301,7 @@ jobs:
         run: make stop-services
       - name: Upload coverage report
         if: github.event_name == 'push'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-report-aerospike
           path: |
