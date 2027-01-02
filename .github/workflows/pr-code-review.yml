@@ -379,7 +379,7 @@ jobs:
         continue-on-error: true
         # About 3x through LiteLLM: qwen is slower.
         timeout-minutes: ${{ vars.LITELLM_BASE_URL && 150 || 50 }}
-        uses: anthropics/claude-code-action@a26b07d8c778b0c43f64618e5fd29fd0f8af72e8 # v1.0.250
+        uses: anthropics/claude-code-action@4845bacbb38b3c4b15d948f035349786f678e068 # v1.0.267
         with:
           # With LITELLM_BASE_URL set: the LiteLLM key only (no Anthropic credential goes to the proxy),
           # and no inline-comment classifier, which calls api.anthropic.com directly with this key.
@@ -437,7 +437,7 @@ jobs:
         if: steps.verify.outputs.missing != ''
         # About 3x through LiteLLM: qwen is slower.
         timeout-minutes: ${{ vars.LITELLM_BASE_URL && 150 || 50 }}
-        uses: anthropics/claude-code-action@a26b07d8c778b0c43f64618e5fd29fd0f8af72e8 # v1.0.250
+        uses: anthropics/claude-code-action@4845bacbb38b3c4b15d948f035349786f678e068 # v1.0.267
         with:
           # With LITELLM_BASE_URL set: the LiteLLM key only (no Anthropic credential goes to the proxy),
           # and no inline-comment classifier, which calls api.anthropic.com directly with this key.
