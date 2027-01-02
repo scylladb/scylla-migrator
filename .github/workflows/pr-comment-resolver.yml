@@ -224,7 +224,7 @@ jobs:
       # always comes from the base branch and a PR cannot rewrite it.
       - name: Round 1 prr
         if: steps.r1.outputs.work == 'true'
-        uses: anthropics/claude-code-action@a26b07d8c778b0c43f64618e5fd29fd0f8af72e8 # v1.0.250
+        uses: anthropics/claude-code-action@4845bacbb38b3c4b15d948f035349786f678e068 # v1.0.267
         with:
           # With LITELLM_BASE_URL set: the LiteLLM key only (no Anthropic credential goes to the proxy),
           # and no inline-comment classifier, which calls api.anthropic.com directly with this key.
@@ -319,7 +319,7 @@ jobs:
 
       - name: Round 2 prr
         if: steps.r2.outputs.work == 'true'
-        uses: anthropics/claude-code-action@a26b07d8c778b0c43f64618e5fd29fd0f8af72e8 # v1.0.250
+        uses: anthropics/claude-code-action@4845bacbb38b3c4b15d948f035349786f678e068 # v1.0.267
         with:
           # With LITELLM_BASE_URL set: the LiteLLM key only (no Anthropic credential goes to the proxy),
           # and no inline-comment classifier, which calls api.anthropic.com directly with this key.
@@ -415,7 +415,7 @@ jobs:
 
       - name: Round 3 prr
         if: steps.r3.outputs.work == 'true'
-        uses: anthropics/claude-code-action@a26b07d8c778b0c43f64618e5fd29fd0f8af72e8 # v1.0.250
+        uses: anthropics/claude-code-action@4845bacbb38b3c4b15d948f035349786f678e068 # v1.0.267
         with:
           # With LITELLM_BASE_URL set: the LiteLLM key only (no Anthropic credential goes to the proxy),
           # and no inline-comment classifier, which calls api.anthropic.com directly with this key.
