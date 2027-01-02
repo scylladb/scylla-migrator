@@ -125,14 +125,14 @@ jobs:
       # The script from the PR's merge commit, with the same base-commit fallback as the review
       # job: a gate that fails on a conflicting PR would also skip the resolver that fixes it.
       # Checked out before the guard, which runs it on Dependabot PRs too.
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         id: gate_tools
         continue-on-error: true
         with:
           sparse-checkout: .github/scripts
           persist-credentials: false
       - if: steps.gate_tools.outcome == 'failure'
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           sparse-checkout: .github/scripts
@@ -224,7 +224,7 @@ jobs:
       # The workflow runs from the PR's merge commit, so take its tools from there too: a PR
       # branch older than these files would not have them, or would have older ones. This runs
       # before the PR checkout, so removing .ci-tools cannot touch the PR's files.
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         id: tools
         continue-on-error: true
         with:
@@ -235,7 +235,7 @@ jobs:
       # base commit, which has the tools unless this PR is the one adding them (a PR branch older
       # than them would not have them, so not the head commit).
       - if: steps.tools.outcome == 'failure'
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: .ci-tools
@@ -253,7 +253,7 @@ jobs:
           install -m 444 .ci-tools/.github/agent-settings.json "$RUNNER_TEMP/agent-settings.json"
           rm -rf .ci-tools
 
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
